@@ -4131,7 +4131,7 @@ static int decon_fb_alloc_memory(struct decon_device *decon, struct decon_win *w
 
 	win->dma_buf_data[1].fence = NULL;
 	win->dma_buf_data[2].fence = NULL;
-	win->plane_cnt = 1;
+	win->plane_cnt = (decon->dt.out_type == DECON_OUT_DP) ? 0 : 1;
 
 	if (decon->dt.out_type == DECON_OUT_DP) {
 #if defined(CONFIG_EXYNOS_DISPLAYPORT)
@@ -4142,16 +4142,29 @@ static int decon_fb_alloc_memory(struct decon_device *decon, struct decon_win *w
 		dsim = v4l2_get_subdevdata(decon->out_sd[0]);
 		dev = dsim->dev;
 	}
+	if (decon->dt.out_type == DECON_OUT_DP) {
 #if defined(CONFIG_SUPPORT_LEGACY_ION)
-	ret = decon_map_ion_handle(decon, dev, &win->dma_buf_data[0], handle,
-			buf, win->idx);
+		ret = decon_map_ion_handle(decon, dev, &win->dp_fb_buf, handle,
+				buf, win->idx);
 #else
-	ret = decon_map_ion_handle(decon, dev, &win->dma_buf_data[0],
-			buf, win->idx);
+		ret = decon_map_ion_handle(decon, dev, &win->dp_fb_buf,
+				buf, win->idx);
 #endif
-	if (!ret)
-		goto err_map;
-	map_dma = win->dma_buf_data[0].dma_addr;
+		if (!ret)
+			goto err_map;
+		map_dma = win->dp_fb_buf.dma_addr;
+	} else {
+#if defined(CONFIG_SUPPORT_LEGACY_ION)
+		ret = decon_map_ion_handle(decon, dev, &win->dma_buf_data[0], handle,
+				buf, win->idx);
+#else
+		ret = decon_map_ion_handle(decon, dev, &win->dma_buf_data[0],
+				buf, win->idx);
+#endif
+		if (!ret)
+			goto err_map;
+		map_dma = win->dma_buf_data[0].dma_addr;
+	}
 
 	dev_info(decon->dev, "alloated memory\n");
 
@@ -4228,14 +4241,11 @@ static int decon_fb_test_alloc_memory(struct decon_device *decon, u32 size)
 	memset(vaddr, 0x00, size);
 
 	fbi->screen_base = vaddr;
-	fbi->screen_size = size;
 
-	if (decon->dt.out_type != DECON_OUT_DP) {
 #if !defined(CONFIG_SUPPORT_LEGACY_ION)
-		dma_buf_vunmap(buf, vaddr);
+	dma_buf_vunmap(buf, vaddr);
 #endif
-		fbi->screen_base = NULL;
-	}
+	fbi->screen_base = NULL;
 
 	if (decon->dt.out_type == DECON_OUT_DP) {
 		displayport = v4l2_get_subdevdata(decon->out_sd[0]);
@@ -4312,6 +4322,7 @@ static int decon_acquire_window(struct decon_device *decon, int idx)
 
 	for (i = 0; i < MAX_PLANE_CNT; ++i)
 		memset(&win->dma_buf_data[i], 0, sizeof(win->dma_buf_data[i]));
+	memset(&win->dp_fb_buf, 0, sizeof(win->dp_fb_buf));
 
 	if (((decon->dt.out_type == DECON_OUT_DSI) || (decon->dt.out_type == DECON_OUT_DP))
 			&& (idx == decon->dt.dft_win)) {
@@ -4321,11 +4332,13 @@ static int decon_acquire_window(struct decon_device *decon, int idx)
 			return ret;
 		}
 #if defined(CONFIG_FB_TEST)
-		ret = decon_fb_test_alloc_memory(decon,
-				win->fbinfo->fix.smem_len);
-		if (ret) {
-			dev_err(decon->dev, "failed to alloc test fb memory\n");
-			return ret;
+		if (decon->dt.out_type != DECON_OUT_DP) {
+			ret = decon_fb_test_alloc_memory(decon,
+					win->fbinfo->fix.smem_len);
+			if (ret) {
+				dev_err(decon->dev, "failed to alloc test fb memory\n");
+				return ret;
+			}
 		}
 #endif
 	}
