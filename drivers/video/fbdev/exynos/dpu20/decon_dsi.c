@@ -1041,6 +1041,8 @@ static u16 fb_panstep(u32 res, u32 res_virtual)
 	return res_virtual > res ? 1 : 0;
 }
 
+static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *info);
+
 int decon_set_par(struct fb_info *info)
 {
 	struct fb_var_screeninfo *var = &info->var;
@@ -1055,6 +1057,10 @@ int decon_set_par(struct fb_info *info)
 				var->bits_per_pixel);
 		info->fix.xpanstep = fb_panstep(var->xres, var->xres_virtual);
 		info->fix.ypanstep = fb_panstep(var->yres, var->yres_virtual);
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+		if (IS_DISPLAYPORT_HPD_PLUG_STATE())
+			return decon_dp_pan_display(var, info);
+#endif
 		return 0;
 	}
 
@@ -1229,14 +1235,13 @@ static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *i
 	struct decon_device *decon0;
 	struct v4l2_subdev *sd = NULL;
 	struct decon_win_config config;
-	struct decon_window_regs win_regs;
 	struct decon_mode_info psr;
 	struct dpp_config dpp_config;
 	struct decon_reg_data *regs;
 	unsigned long aclk_khz;
 	int win_no = decon->dt.dft_win;
 	int dpp_id = decon->dt.dft_ch;
-	int ret = 0;
+	int i, ret = 0;
 
 #if defined(CONFIG_EXYNOS_DISPLAYPORT)
 	if (!IS_DISPLAYPORT_HPD_PLUG_STATE()) {
@@ -1244,6 +1249,11 @@ static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *i
 		return 0;
 	}
 #endif
+
+	if (!win->dp_fb_buf.dma_addr) {
+		decon_err("%s: decon%d dp_fb_buf not allocated\n", __func__, decon->id);
+		return -ENOMEM;
+	}
 
 	if (IS_DECON_OFF_STATE(decon)) {
 		ret = decon_update_pwr_state(decon, DISP_PWR_NORMAL);
@@ -1266,13 +1276,19 @@ static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *i
 		goto out_unlock;
 	}
 
-	/* Avoid IDMA channel collision if decon0 is active simultaneously */
+	/*
+	 * Avoid IDMA channel collision with decon0 (which defaults to ch 0 / GF0,
+	 * even if decon0 is currently in HIBER with cur_using_dpp == 0).
+	 */
+	if (dpp_id == 0 && decon->dt.dpp_cnt > 3)
+		dpp_id = 2; /* IDMA_GF1 */
+
 	decon0 = get_decon_drvdata(0);
 	if (decon0 && !IS_DECON_OFF_STATE(decon0) &&
 			test_bit(dpp_id, &decon0->cur_using_dpp)) {
 		int ch;
 
-		for (ch = decon->dt.dpp_cnt - 2; ch >= 0; ch--) {
+		for (ch = decon->dt.dpp_cnt - 2; ch >= 1; ch--) {
 			if (!test_bit(ch, &decon0->cur_using_dpp)) {
 				dpp_id = ch;
 				break;
@@ -1296,11 +1312,13 @@ static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *i
 		goto out_unlock;
 	}
 
+	info->fix.smem_start = win->dp_fb_buf.dma_addr;
+
 	config.state = DECON_WIN_STATE_BUFFER;
 	config.idma_type = dpp_id;
 	config.plane_alpha = 0xFF;
 	config.blending = DECON_BLENDING_NONE;
-	config.dpp_parm.addr[0] = info->fix.smem_start;
+	config.dpp_parm.addr[0] = win->dp_fb_buf.dma_addr;
 
 	config.src.x = var->xoffset;
 	config.src.y = var->yoffset;
@@ -1333,7 +1351,30 @@ static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *i
 		goto out_unlock;
 	}
 
+	/* Populate regs->win_regs[] and regs->dpp_config[] BEFORE BTS BW calculation */
 	regs->num_of_window = 1;
+	for (i = 0; i < decon->dt.max_win; i++) {
+		regs->win_regs[i].wincon = 0;
+		regs->win_regs[i].winmap_state = true;
+		regs->dpp_config[i].state = DECON_WIN_STATE_DISABLED;
+	}
+
+	regs->win_regs[win_no].wincon = wincon(dpu_get_alpha_len(config.format), 0, 0,
+			config.plane_alpha, config.blending, win_no);
+	regs->win_regs[win_no].start_pos = win_start_pos(config.dst.x, config.dst.y);
+	regs->win_regs[win_no].end_pos = win_end_pos(config.dst.x, config.dst.y,
+			config.dst.w, config.dst.h);
+	regs->win_regs[win_no].pixel_count = config.dst.w * config.dst.h;
+	regs->win_regs[win_no].whole_w = config.dst.f_w;
+	regs->win_regs[win_no].whole_h = config.dst.f_h;
+	regs->win_regs[win_no].offset_x = config.dst.x;
+	regs->win_regs[win_no].offset_y = config.dst.y;
+	regs->win_regs[win_no].ch = dpp_id;
+	regs->win_regs[win_no].plane_alpha = config.plane_alpha;
+	regs->win_regs[win_no].format = config.format;
+	regs->win_regs[win_no].blend = config.blending;
+	regs->win_regs[win_no].winmap_state = false;
+
 	memcpy(&regs->dpp_config[win_no], &config, sizeof(struct decon_win_config));
 	regs->dpp_config[win_no].format = dpu_translate_fmt_to_dpp(config.format);
 
@@ -1374,29 +1415,20 @@ static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *i
 		goto out_bts;
 	}
 
-	memset(&win_regs, 0, sizeof(struct decon_window_regs));
-	win_regs.wincon = wincon(dpu_get_alpha_len(config.format), 0, 0,
-			config.plane_alpha, config.blending, win_no);
-	win_regs.start_pos = win_start_pos(config.dst.x, config.dst.y);
-	win_regs.end_pos = win_end_pos(config.dst.x, config.dst.y,
-			config.dst.w, config.dst.h);
-	win_regs.pixel_count = config.dst.w * config.dst.h;
-	win_regs.whole_w = config.dst.f_w;
-	win_regs.whole_h = config.dst.f_h;
-	win_regs.offset_x = config.dst.x;
-	win_regs.offset_y = config.dst.y;
-	win_regs.ch = dpp_id;
-	win_regs.plane_alpha = config.plane_alpha;
-	win_regs.format = config.format;
-	win_regs.blend = config.blending;
+	/* Update all windows so any stale windows left by HWC are disabled */
+	for (i = 0; i < decon->dt.max_win; i++) {
+		decon_reg_set_window_control(decon->id, i, &regs->win_regs[i],
+				regs->win_regs[i].winmap_state);
+	}
 
-	decon_reg_set_window_control(decon->id, win_no, &win_regs, false);
 	decon_reg_all_win_shadow_update_req(decon->id);
 	decon_reg_start(decon->id, &psr);
 
 	decon_wait_for_vsync(decon, VSYNC_TIMEOUT_MSEC);
 	if (decon_reg_wait_update_done_timeout(decon->id, SHADOW_UPDATE_TIMEOUT) < 0)
 		decon_err("%s: decon%d wait_for_update_timeout\n", __func__, decon->id);
+
+	decon_dpp_stop(decon, false);
 
 out_bts:
 #if defined(CONFIG_EXYNOS_BTS)
@@ -1539,10 +1571,13 @@ int decon_mmap(struct fb_info *info, struct vm_area_struct *vma)
 	struct decon_win *win = info->par;
 	struct dma_buf *dmabuf;
 
+	if (win->decon->dt.out_type == DECON_OUT_DP)
+		dmabuf = win->dp_fb_buf.dma_buf;
+	else
 #if defined(CONFIG_FB_TEST)
-	dmabuf = win->fb_buf_data.dma_buf;
+		dmabuf = win->fb_buf_data.dma_buf;
 #else
-	dmabuf = win->dma_buf_data[0].dma_buf;
+		dmabuf = win->dma_buf_data[0].dma_buf;
 #endif
 	if (!dmabuf)
 		return -ENOMEM;
