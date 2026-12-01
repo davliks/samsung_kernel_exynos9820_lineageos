@@ -976,6 +976,9 @@ static void displayport_set_switch_state(struct displayport_device *displayport,
 #endif
 }
 
+static int dp_disable_hdcp = 1;
+module_param(dp_disable_hdcp, int, 0644);
+
 static void displayport_fbdev_autostart(struct displayport_device *displayport)
 {
 	struct decon_device *decon = get_decon_drvdata(2);
@@ -1646,9 +1649,11 @@ static void displayport_hpd_irq_work(struct work_struct *work)
 #endif
 			displayport_link_training();
 
-			hdcp13_info.auth_state = HDCP13_STATE_NOT_AUTHENTICATED;
-			queue_delayed_work(displayport->dp_wq,
-					&displayport->hdcp13_work, msecs_to_jiffies(2000));
+			if (!dp_disable_hdcp) {
+				hdcp13_info.auth_state = HDCP13_STATE_NOT_AUTHENTICATED;
+				queue_delayed_work(displayport->dp_wq,
+						&displayport->hdcp13_work, msecs_to_jiffies(2000));
+			}
 		}
 	} else {
 		displayport_reg_dpcd_read(DPCD_ADD_DEVICE_SERVICE_IRQ_VECTOR, 1, val);
@@ -2174,12 +2179,12 @@ static int displayport_check_hdcp_version(void)
 
 	return ret;
 }
-static bool dp_hdcp_enable;
+
 static void hdcp_start(struct displayport_device *displayport)
 {
-	if (!dp_hdcp_enable) {
+	if (dp_disable_hdcp) {
 		displayport->hdcp_ver = 0;
-		displayport_info("HDCP disabled (native fbdev)\n");
+		displayport_info("HDCP disabled for native fbdev DP\n");
 		return;
 	}
 	displayport->hdcp_ver = displayport_check_hdcp_version();
