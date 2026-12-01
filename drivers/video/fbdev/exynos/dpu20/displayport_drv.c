@@ -2174,9 +2174,14 @@ static int displayport_check_hdcp_version(void)
 
 	return ret;
 }
-
+static bool dp_hdcp_enable;
 static void hdcp_start(struct displayport_device *displayport)
 {
+	if (!dp_hdcp_enable) {
+		displayport->hdcp_ver = 0;
+		displayport_info("HDCP disabled (native fbdev)\n");
+		return;
+	}
 	displayport->hdcp_ver = displayport_check_hdcp_version();
 #if defined(HDCP_SUPPORT)
 	if (displayport->hdcp_ver == HDCP_VERSION_2_2)
