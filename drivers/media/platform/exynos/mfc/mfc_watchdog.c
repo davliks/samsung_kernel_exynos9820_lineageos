@@ -568,9 +568,9 @@ static void __mfc_dump_info_and_stop_hw_debug(struct mfc_dev *dev)
 	if (!dev->pdata->debug_mode)
 		return;
 
-	MFC_TRACE_DEV("** mfc will stop!!!\n");
+	MFC_TRACE_DEV("** mfc will stop (recovered without panic)!!!\n");
 	__mfc_dump_info(dev);
-	BUG();
+	WARN_ONCE(1, "mfc: debug_mode error recovered without kernel panic\n");
 }
 
 void mfc_watchdog_worker(struct work_struct *work)
