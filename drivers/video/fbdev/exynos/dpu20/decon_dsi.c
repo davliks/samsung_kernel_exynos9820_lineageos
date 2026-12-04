@@ -32,6 +32,9 @@
 #include "decon.h"
 #include "dsim.h"
 #include "dpp.h"
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+#include "displayport.h"
+#endif
 //#include "../../../../soc/samsung/pwrcal/pwrcal.h"
 //#include "../../../../soc/samsung/pwrcal/S5E8890/S5E8890-vclk.h"
 #include "../../../../../kernel/irq/internals.h"
@@ -1052,6 +1055,15 @@ int decon_set_par(struct fb_info *info)
 	int win_no = win->idx;
 
 	if (decon->dt.out_type == DECON_OUT_DP) {
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+		if (IS_DISPLAYPORT_HPD_PLUG_STATE()) {
+			int ret;
+
+			ret = displayport_fbdev_set_mode(decon, var);
+			if (ret < 0)
+				return ret;
+		}
+#endif
 		info->fix.visual = fb_visual(var->bits_per_pixel, 0);
 		info->fix.line_length = fb_linelength(var->xres_virtual,
 				var->bits_per_pixel);
@@ -1174,6 +1186,21 @@ int decon_check_var(struct fb_var_screeninfo *var, struct fb_info *info)
 	default:
 		decon_err("invalid bpp %d\n", var->bits_per_pixel);
 		return -EINVAL;
+	}
+
+	if (decon->dt.out_type == DECON_OUT_DP) {
+		u64 need = (u64)var->xres_virtual * var->yres_virtual *
+				(var->bits_per_pixel / 8);
+
+		if (need > info->fix.smem_len) {
+			decon_err("fb%d var %ux%u (%ux%u virt, %dbpp) exceeds smem_len %u\n",
+					decon->id, var->xres, var->yres,
+					var->xres_virtual, var->yres_virtual,
+					var->bits_per_pixel, info->fix.smem_len);
+			return -EINVAL;
+		}
+		if (!var->pixclock && info->var.pixclock)
+			var->pixclock = info->var.pixclock;
 	}
 
 	decon_dbg("xres:%d, yres:%d, v_xres:%d, v_yres:%d, bpp:%d\n",
@@ -1303,8 +1330,13 @@ static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *i
 		break;
 	case 24:
 	case 32:
-		/* Matches R@16 G@8 B@0 A@24 configured in decon_check_var */
-		config.format = DECON_PIXEL_FORMAT_ARGB_8888;
+		/*
+		 * fbdev configures R@16 G@8 B@0 A@24 (memory layout B,G,R,A).
+		 * dpu_translate_fmt_to_dpp(BGRA_8888 / BGRX_8888) maps to
+		 * IDMA_IMG_FORMAT_ARGB8888 / XRGB8888 matching R@16 G@8 B@0.
+		 */
+		config.format = (var->transp.length > 0) ?
+			DECON_PIXEL_FORMAT_BGRA_8888 : DECON_PIXEL_FORMAT_BGRX_8888;
 		break;
 	default:
 		decon_err("%s: unsupported bpp %d\n", __func__, var->bits_per_pixel);

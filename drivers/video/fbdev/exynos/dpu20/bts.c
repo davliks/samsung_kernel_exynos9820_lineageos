@@ -612,7 +612,8 @@ void dpu_bts_update_bw(struct decon_device *decon, struct decon_reg_data *regs,
 
 #if defined(CONFIG_EXYNOS_DISPLAYPORT)
 		if ((displayport->state == DISPLAYPORT_STATE_ON)
-			&& (pixelclock >= UHD_60HZ_PIXEL_CLOCK)) /* 4K DP case */
+			&& ((decon->dt.out_type == DECON_OUT_DP) ||
+				(pixelclock >= UHD_60HZ_PIXEL_CLOCK)))
 			return;
 #endif
 		if (decon->bts.max_disp_freq <= decon->bts.prev_max_disp_freq)
@@ -629,7 +630,8 @@ void dpu_bts_update_bw(struct decon_device *decon, struct decon_reg_data *regs,
 
 #if defined(CONFIG_EXYNOS_DISPLAYPORT)
 		if ((displayport->state == DISPLAYPORT_STATE_ON)
-			&& (pixelclock >= UHD_60HZ_PIXEL_CLOCK)) /* 4K DP case */
+			&& ((decon->dt.out_type == DECON_OUT_DP) ||
+				(pixelclock >= UHD_60HZ_PIXEL_CLOCK)))
 			return;
 #endif
 
@@ -705,11 +707,26 @@ void dpu_bts_acquire_bw(struct decon_device *decon)
 			decon->bts.scen_updated = 1;
 			bts_update_scen(BS_DP_DEFAULT, 1);
 		}
-	} else { /* pixelclock < 533000000 ? */ 
+	} else { /* non-4K DP (1080p60/30, 720p60, etc.) still needs steady DPU/INT/MIF clocks */
 		if (pm_qos_request_active(&decon->bts.mif_qos))
-			pm_qos_update_request(&decon->bts.mif_qos, 1352 * 1000);
+			pm_qos_update_request(&decon->bts.mif_qos, 1794 * 1000);
 		else
 			DPU_ERR_BTS("%s mif qos setting error\n", __func__);
+
+		if (pm_qos_request_active(&decon->bts.int_qos))
+			pm_qos_update_request(&decon->bts.int_qos, 534 * 1000);
+		else
+			DPU_ERR_BTS("%s int qos setting error\n", __func__);
+
+		if (pm_qos_request_active(&decon->bts.disp_qos))
+			pm_qos_update_request(&decon->bts.disp_qos, 640 * 1000);
+		else
+			DPU_ERR_BTS("%s disp qos setting error\n", __func__);
+
+		if (!decon->bts.scen_updated) {
+			decon->bts.scen_updated = 1;
+			bts_update_scen(BS_DP_DEFAULT, 1);
+		}
 	}
 
 	DPU_DEBUG_BTS("%s: decon%d, pixelclock(%u)\n", __func__, decon->id,

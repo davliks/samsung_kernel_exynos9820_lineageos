@@ -979,6 +979,197 @@ static void displayport_set_switch_state(struct displayport_device *displayport,
 static int dp_disable_hdcp = 1;
 module_param(dp_disable_hdcp, int, 0644);
 
+static int dp_fbdev_only = 0;
+module_param(dp_fbdev_only, int, 0644);
+
+static void displayport_fill_fb_var_timings(struct fb_var_screeninfo *var,
+		videoformat video)
+{
+	const struct v4l2_bt_timings *bt = &supported_videos[video].dv_timings.bt;
+
+	var->xres = bt->width;
+	var->yres = bt->height;
+	if (var->xres_virtual < bt->width)
+		var->xres_virtual = bt->width;
+	if (var->yres_virtual < bt->height)
+		var->yres_virtual = bt->height;
+	var->pixclock = bt->pixelclock ?
+		(u32)div64_u64(1000000000000ULL, bt->pixelclock) : 0;
+	var->left_margin = bt->hbackporch;
+	var->right_margin = bt->hfrontporch;
+	var->upper_margin = bt->vbackporch;
+	var->lower_margin = bt->vfrontporch;
+	var->hsync_len = bt->hsync;
+	var->vsync_len = bt->vsync;
+	var->vmode = bt->interlaced ? FB_VMODE_INTERLACED : FB_VMODE_NONINTERLACED;
+	var->sync = 0;
+	if (bt->polarities & V4L2_DV_HSYNC_POS_POL)
+		var->sync |= FB_SYNC_HOR_HIGH_ACT;
+	if (bt->polarities & V4L2_DV_VSYNC_POS_POL)
+		var->sync |= FB_SYNC_VERT_HIGH_ACT;
+}
+
+static void displayport_populate_fb_modelist(struct fb_info *fbinfo,
+		videoformat active_video)
+{
+	int i;
+
+	fb_destroy_modelist(&fbinfo->modelist);
+	INIT_LIST_HEAD(&fbinfo->modelist);
+
+	for (i = 0; i < supported_videos_pre_cnt; i++) {
+		const struct v4l2_bt_timings *bt = &supported_videos[i].dv_timings.bt;
+		struct fb_videomode mode;
+
+		if (!supported_videos[i].edid_support_match && i != active_video)
+			continue;
+		if (bt->interlaced || !bt->pixelclock || !bt->width || !bt->height)
+			continue;
+		if ((u64)bt->width * bt->height * 2 * (DEFAULT_BPP / 8) >
+				fbinfo->fix.smem_len)
+			continue;
+
+		memset(&mode, 0, sizeof(mode));
+		mode.xres = bt->width;
+		mode.yres = bt->height;
+		mode.pixclock = (u32)div64_u64(1000000000000ULL, bt->pixelclock);
+		mode.left_margin = bt->hbackporch;
+		mode.right_margin = bt->hfrontporch;
+		mode.upper_margin = bt->vbackporch;
+		mode.lower_margin = bt->vfrontporch;
+		mode.hsync_len = bt->hsync;
+		mode.vsync_len = bt->vsync;
+		mode.refresh = supported_videos[i].fps;
+		mode.vmode = FB_VMODE_NONINTERLACED;
+		if (bt->polarities & V4L2_DV_HSYNC_POS_POL)
+			mode.sync |= FB_SYNC_HOR_HIGH_ACT;
+		if (bt->polarities & V4L2_DV_VSYNC_POS_POL)
+			mode.sync |= FB_SYNC_VERT_HIGH_ACT;
+
+		fb_add_videomode(&mode, &fbinfo->modelist);
+	}
+}
+
+static int displayport_find_fbdev_video(u32 xres, u32 yres, u32 pixclock,
+		u32 smem_len, videoformat fallback)
+{
+	int pass, i;
+	int best = -1;
+	u64 best_diff = U64_MAX;
+
+	for (pass = 0; pass < 2 && best < 0; pass++) {
+		for (i = 0; i < supported_videos_pre_cnt; i++) {
+			const struct v4l2_bt_timings *bt = &supported_videos[i].dv_timings.bt;
+			u32 pclk_ps;
+			u64 diff;
+
+			if (pass == 0 && !supported_videos[i].edid_support_match)
+				continue;
+			if (bt->interlaced || !bt->pixelclock)
+				continue;
+			if (bt->width != xres || bt->height != yres)
+				continue;
+			if ((u64)bt->width * bt->height * 2 * (DEFAULT_BPP / 8) > smem_len)
+				continue;
+
+			pclk_ps = (u32)div64_u64(1000000000000ULL, bt->pixelclock);
+			if (pixclock)
+				diff = abs((s64)pclk_ps - (s64)pixclock);
+			else
+				diff = (i == fallback) ? 0 : (1000000ULL - supported_videos[i].fps);
+
+			if (best < 0 || diff < best_diff) {
+				best = i;
+				best_diff = diff;
+			}
+		}
+	}
+
+	return best;
+}
+
+int displayport_fbdev_set_mode(struct decon_device *decon,
+		struct fb_var_screeninfo *var)
+{
+	struct displayport_device *displayport = get_displayport_drvdata();
+	struct fb_info *fbinfo;
+	int target;
+	int ret = 0;
+
+	if (!decon || !decon->win[decon->dt.dft_win] || !displayport)
+		return 0;
+
+	fbinfo = decon->win[decon->dt.dft_win]->fbinfo;
+	if (!fbinfo)
+		return 0;
+
+	if (!mutex_trylock(&displayport->hpd_lock))
+		return -EBUSY;
+
+	if (!displayport->hpd_current_state || displayport->hwc_active)
+		goto out_unlock;
+
+	target = displayport_find_fbdev_video(var->xres, var->yres,
+			var->pixclock, fbinfo->fix.smem_len,
+			displayport->cur_video);
+	if (target < 0)
+		goto out_sync_var;
+
+	if (target != displayport->cur_video) {
+		displayport_info("%s: switching DP fbdev mode %s -> %s\n",
+				__func__, supported_videos[displayport->cur_video].name,
+				supported_videos[target].name);
+
+		if (displayport->state == DISPLAYPORT_STATE_ON) {
+			pm_runtime_get_sync(displayport->dev);
+			mutex_lock(&decon->lock);
+			_decon_disable(decon, DECON_STATE_OFF);
+			mutex_unlock(&decon->lock);
+
+			displayport->cur_video = target;
+			displayport->cur_timings = supported_videos[target].dv_timings;
+			decon_displayport_get_out_sd(decon);
+
+			displayport_reg_sw_reset();
+			displayport_reg_init();
+			displayport->state = DISPLAYPORT_STATE_INIT;
+			usleep_range(10000, 11000);
+			ret = displayport_link_training();
+			if (ret < 0) {
+				displayport_err("%s: link training failed (%d)\n",
+						__func__, ret);
+				displayport_reg_deinit();
+				displayport_reg_phy_disable();
+				displayport->state = DISPLAYPORT_STATE_OFF;
+				pm_runtime_put_sync(displayport->dev);
+				goto out_unlock;
+			}
+			displayport_audio_init_config();
+
+			mutex_lock(&decon->lock);
+			ret = _decon_enable(decon, DECON_STATE_ON);
+			mutex_unlock(&decon->lock);
+			if (ret < 0) {
+				displayport_reg_deinit();
+				displayport_reg_phy_disable();
+				displayport->state = DISPLAYPORT_STATE_OFF;
+				pm_runtime_put_sync(displayport->dev);
+				goto out_unlock;
+			}
+		} else {
+			displayport->cur_video = target;
+			displayport->cur_timings = supported_videos[target].dv_timings;
+			decon_displayport_get_out_sd(decon);
+		}
+	}
+
+out_sync_var:
+	displayport_fill_fb_var_timings(var, displayport->cur_video);
+out_unlock:
+	mutex_unlock(&displayport->hpd_lock);
+	return ret;
+}
+
 static void displayport_fbdev_autostart(struct displayport_device *displayport)
 {
 	struct decon_device *decon = get_decon_drvdata(2);
@@ -1033,22 +1224,16 @@ static void displayport_fbdev_autostart(struct displayport_device *displayport)
 		return;
 	}
 
-	fbinfo->var.xres = decon->lcd_info->xres;
-	fbinfo->var.yres = decon->lcd_info->yres;
-	fbinfo->var.xres_virtual = decon->lcd_info->xres;
-	fbinfo->var.yres_virtual = decon->lcd_info->yres * 2;
 	fbinfo->var.xoffset = 0;
 	fbinfo->var.yoffset = 0;
-	fbinfo->var.left_margin = decon->lcd_info->hbp;
-	fbinfo->var.right_margin = decon->lcd_info->hfp;
-	fbinfo->var.upper_margin = decon->lcd_info->vbp;
-	fbinfo->var.lower_margin = decon->lcd_info->vfp;
-	fbinfo->var.hsync_len = decon->lcd_info->hsa;
-	fbinfo->var.vsync_len = decon->lcd_info->vsa;
+	fbinfo->var.xres_virtual = decon->lcd_info->xres;
+	fbinfo->var.yres_virtual = decon->lcd_info->yres * 2;
+	displayport_fill_fb_var_timings(&fbinfo->var, video);
 	fbinfo->var.bits_per_pixel = DEFAULT_BPP;
 	decon_check_var(&fbinfo->var, fbinfo);
 	fbinfo->fix.visual = FB_VISUAL_TRUECOLOR;
 	fbinfo->fix.line_length = fbinfo->var.xres * fbinfo->var.bits_per_pixel / 8;
+	displayport_populate_fb_modelist(fbinfo, video);
 
 	ret = decon_update_pwr_state(decon, DISP_PWR_NORMAL);
 	if (!ret)
@@ -1084,6 +1269,7 @@ void displayport_hpd_changed(int state)
 		displayport->hpd_state = HPD_PLUG;
 		dp_hdcp_state = DP_CONNECT;
 		displayport->auto_test_mode = 0;
+		displayport->hwc_active = false;
 		displayport->best_video = EDID_DEFAULT_TIMINGS_IDX;
 		/* PHY power on */
 		displayport_reg_sw_reset();
@@ -1128,19 +1314,30 @@ void displayport_hpd_changed(int state)
 		 */
 
 		if (displayport->bist_used == 0) {
-			displayport_set_switch_state(displayport, 1);
-			timeout = wait_event_interruptible_timeout(displayport->dp_wait,
-				(displayport->state == DISPLAYPORT_STATE_ON), msecs_to_jiffies(1000));
+			if (dp_fbdev_only) {
+				displayport_info("dp_fbdev_only=1, starting native fbdev DP\n");
 #if defined(CONFIG_SND_SOC_SAMSUNG_DISPLAYPORT)
-			dp_ado_switch_set_state(edid_audio_informs());
+				dp_ado_switch_set_state(edid_audio_informs());
 #endif
-			if (!timeout) {
-				displayport_info("no Android HWC response, starting native fbdev DP\n");
 				displayport_fbdev_autostart(displayport);
+			} else {
+				displayport_set_switch_state(displayport, 1);
+				timeout = wait_event_interruptible_timeout(displayport->dp_wait,
+					(displayport->state == DISPLAYPORT_STATE_ON), msecs_to_jiffies(1500));
+#if defined(CONFIG_SND_SOC_SAMSUNG_DISPLAYPORT)
+				dp_ado_switch_set_state(edid_audio_informs());
+#endif
+				if (!timeout && !displayport->hwc_active) {
+					displayport_info("no Android HWC response, starting native fbdev DP\n");
+					displayport_fbdev_autostart(displayport);
+				} else if (!timeout && displayport->hwc_active) {
+					displayport_info("Android HWC active, skipping fbdev autostart\n");
+				}
 			}
 		} else
 			displayport_enable(displayport);
 	} else {
+		displayport->hwc_active = false;
 		displayport_reg_print_audio_state();
 #if defined(CONFIG_EXYNOS_HDCP2)
 		if (displayport->hdcp_ver == HDCP_VERSION_2_2) {
@@ -2395,6 +2592,7 @@ static int displayport_s_dv_timings(struct v4l2_subdev *sd,
 
 	displayport->cur_video = displayport_setting_videoformat;
 	displayport->cur_timings = *timings;
+	displayport->hwc_active = true;
 
 	decon_displayport_get_out_sd(decon);
 
@@ -3752,6 +3950,37 @@ static ssize_t forced_resolution_store(struct class *dev,
 }
 static CLASS_ATTR_RW(forced_resolution);
 
+static ssize_t fbdev_only_show(struct class *class,
+		struct class_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n", dp_fbdev_only);
+}
+
+static ssize_t fbdev_only_store(struct class *dev,
+		struct class_attribute *attr, const char *buf, size_t size)
+{
+	int val = 0;
+	int ret;
+	struct displayport_device *displayport = get_displayport_drvdata();
+
+	ret = kstrtoint(buf, 0, &val);
+	if (ret)
+		return ret;
+
+	val = val ? 1 : 0;
+	if (dp_fbdev_only != val) {
+		dp_fbdev_only = val;
+		if (displayport && displayport->hpd_current_state) {
+			displayport_hpd_changed(0);
+			msleep(100);
+			displayport_hpd_changed(1);
+		}
+	}
+
+	return size;
+}
+static CLASS_ATTR_RW(fbdev_only);
+
 static ssize_t reduced_resolution_show(struct class *class,
 		struct class_attribute *attr, char *buf)
 {
@@ -4312,6 +4541,9 @@ static int displayport_probe(struct platform_device *pdev)
 			ret = class_create_file(dp_class, &class_attr_forced_resolution);
 			if (ret)
 				displayport_err("failed to create attr_dp_forced_resolution\n");
+			ret = class_create_file(dp_class, &class_attr_fbdev_only);
+			if (ret)
+				displayport_err("failed to create attr_dp_fbdev_only\n");
 			ret = class_create_file(dp_class, &class_attr_reduced_resolution);
 			if (ret)
 				displayport_err("failed to create attr_dp_reduced_resolution\n");

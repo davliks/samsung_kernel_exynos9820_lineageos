@@ -733,6 +733,7 @@ struct displayport_device {
 	u8 *edid_test_buf;
 
 	videoformat best_video;
+	bool hwc_active;
 };
 
 struct displayport_debug_param {
@@ -1279,8 +1280,12 @@ static inline bool IS_DISPLAYPORT_HPD_PLUG_STATE(void)
 	return (bool)displayport->hpd_current_state;
 }
 
+struct decon_device;
+struct fb_var_screeninfo;
 int displayport_enable(struct displayport_device *displayport);
 int displayport_disable(struct displayport_device *displayport);
+int displayport_fbdev_set_mode(struct decon_device *decon,
+		struct fb_var_screeninfo *var);
 
 void displayport_reg_init(void);
 void displayport_reg_deinit(void);

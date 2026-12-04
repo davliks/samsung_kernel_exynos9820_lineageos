@@ -627,6 +627,26 @@ int _decon_enable(struct decon_device *decon, enum decon_state state)
 		return 0;
 	}
 
+	if (decon->dt.out_type == DECON_OUT_DP) {
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+		if (!IS_DISPLAYPORT_HPD_PLUG_STATE()) {
+			decon_info("decon-%d skip enable (DP HPD unplugged)\n",
+					decon->id);
+			return -ENODEV;
+		}
+#endif
+		if (!decon->lcd_info)
+			decon_displayport_get_out_sd(decon);
+		ret = pm_runtime_get_sync(decon->dev);
+		if (ret < 0) {
+			decon_err("decon-%d failed pm_runtime_get_sync (%d)\n",
+					decon->id, ret);
+			pm_runtime_put_noidle(decon->dev);
+			return ret;
+		}
+		ret = 0;
+	}
+
 	pm_stay_awake(decon->dev);
 	dev_warn(decon->dev, "pm_stay_awake");
 
@@ -647,6 +667,14 @@ int _decon_enable(struct decon_device *decon, enum decon_state state)
 	if (ret < 0) {
 		decon_err("%s decon-%d failed to set subdev %s state\n",
 				__func__, decon->id, decon_state_names[state]);
+		if (decon->dt.out_type == DECON_OUT_DP) {
+#if defined(CONFIG_EXYNOS_BTS)
+			decon->bts.ops->bts_release_bw(decon);
+#endif
+			pm_relax(decon->dev);
+			pm_runtime_put_sync(decon->dev);
+			return ret;
+		}
 	}
 
 	decon_to_init_param(decon, &p);
@@ -974,6 +1002,9 @@ int _decon_disable(struct decon_device *decon, enum decon_state state)
 
 	decon->state = state;
 
+	if (decon->dt.out_type == DECON_OUT_DP)
+		pm_runtime_put_sync(decon->dev);
+
 #if defined(CONFIG_EXYNOS_PD)
 	if (decon->pm_domain) {
 		if (dpu_pm_domain_check_status(decon->pm_domain)) {
@@ -1214,6 +1245,8 @@ static int decon_dp_disable(struct decon_device *decon)
 #endif
 
 	decon->state = DECON_STATE_OFF;
+	pm_relax(decon->dev);
+	pm_runtime_put_sync(decon->dev);
 err:
 	mutex_unlock(&decon->lock);
 	return ret;
@@ -1272,6 +1305,15 @@ static int decon_blank(int blank_mode, struct fb_info *info)
 #endif
 		break;
 	case FB_BLANK_UNBLANK:
+		if (decon->dt.out_type == DECON_OUT_DP) {
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+			if (!IS_DISPLAYPORT_HPD_PLUG_STATE()) {
+				decon_info("decon-%d skip UNBLANK (DP HPD unplugged)\n",
+						decon->id);
+				break;
+			}
+#endif
+		}
 		DPU_EVENT_LOG(DPU_EVT_UNBLANK, &decon->sd, ktime_set(0, 0));
 		ret = decon_update_pwr_state(decon, DISP_PWR_NORMAL);
 		if (ret) {
