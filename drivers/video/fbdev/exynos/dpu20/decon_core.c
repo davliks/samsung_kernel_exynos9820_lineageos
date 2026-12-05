@@ -2592,6 +2592,9 @@ static void decon_update_regs(struct decon_device *decon,
 	int i, err;
 	/* flag for video emulation */
 	int video_emul_en;
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+	bool dp_arb_locked = false;
+#endif
 
 	video_emul_en = 0;
 #if defined(CONFIG_SUPPORT_HMD) && defined(CONFIG_EXYNOS_COMMON_PANEL)
@@ -2634,7 +2637,17 @@ video_emul_check_done:
 	decon_update_afbc_info(decon, regs, true);
 #endif
 
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+	if (decon->id == 0) {
+		decon_dp_arb_lock();
+		dp_arb_locked = true;
+	}
+#endif
 	decon_check_used_dpp(decon, regs);
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+	if (dp_arb_locked)
+		decon_dp_evict_dpp(decon);
+#endif
 
 	decon_update_hdr_info(decon, regs);
 
@@ -2654,6 +2667,12 @@ video_emul_check_done:
 	if (regs->num_of_window) {
 #endif
 		if (__decon_update_regs(decon, regs) < 0) {
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+			if (dp_arb_locked) {
+				decon_dp_arb_unlock();
+				dp_arb_locked = false;
+			}
+#endif
 #if defined(CONFIG_EXYNOS_COMMON_PANEL)
 			if (decon_is_bypass(decon))
 				goto end;
@@ -2667,12 +2686,24 @@ video_emul_check_done:
 #endif
 			BUG();
 		}
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+		if (dp_arb_locked) {
+			decon_dp_arb_unlock();
+			dp_arb_locked = false;
+		}
+#endif
 		if (!regs->num_of_window) {
 			decon_save_cur_buf_info(decon, regs);
 			decon_wait_for_vsync(decon, VSYNC_TIMEOUT_MSEC);
 			goto end;
 		}
 	} else {
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+		if (dp_arb_locked) {
+			decon_dp_arb_unlock();
+			dp_arb_locked = false;
+		}
+#endif
 		if (regs->dpp_config[DECON_WIN_UPDATE_IDX].state ==
 				DECON_WIN_STATE_MRESOL) {
 			if (regs->mres_update) {
@@ -2780,10 +2811,23 @@ int decon_update_last_regs(struct decon_device *decon,
 {
 	int ret = 0;
 	struct decon_mode_info psr;
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+	bool dp_arb_locked = false;
+#endif
 
 	decon_exit_hiber(decon);
 
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+	if (decon->id == 0) {
+		decon_dp_arb_lock();
+		dp_arb_locked = true;
+	}
+#endif
 	decon_check_used_dpp(decon, regs);
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+	if (dp_arb_locked)
+		decon_dp_evict_dpp(decon);
+#endif
 
 	decon_update_hdr_info(decon, regs);
 
@@ -2799,15 +2843,33 @@ int decon_update_last_regs(struct decon_device *decon,
 
 	if (regs->num_of_window) {
 		if (__decon_update_regs(decon, regs) < 0) {
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+			if (dp_arb_locked) {
+				decon_dp_arb_unlock();
+				dp_arb_locked = false;
+			}
+#endif
 			decon_err("%s decon_update_regs failed\n", __func__);
 			goto end;
 		}
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+		if (dp_arb_locked) {
+			decon_dp_arb_unlock();
+			dp_arb_locked = false;
+		}
+#endif
 		if (!regs->num_of_window) {
 			decon_save_cur_buf_info(decon, regs);
 			decon_wait_for_vsync(decon, VSYNC_TIMEOUT_MSEC);
 			goto end;
 		}
 	} else {
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+		if (dp_arb_locked) {
+			decon_dp_arb_unlock();
+			dp_arb_locked = false;
+		}
+#endif
 		decon_save_cur_buf_info(decon, regs);
 		decon_wait_for_vsync(decon, VSYNC_TIMEOUT_MSEC);
 		goto end;

@@ -1286,6 +1286,9 @@ int displayport_enable(struct displayport_device *displayport);
 int displayport_disable(struct displayport_device *displayport);
 int displayport_fbdev_set_mode(struct decon_device *decon,
 		struct fb_var_screeninfo *var);
+void decon_dp_arb_lock(void);
+void decon_dp_arb_unlock(void);
+void decon_dp_evict_dpp(struct decon_device *decon0);
 
 void displayport_reg_init(void);
 void displayport_reg_deinit(void);

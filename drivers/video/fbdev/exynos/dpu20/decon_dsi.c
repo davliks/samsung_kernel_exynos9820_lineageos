@@ -1257,11 +1257,53 @@ int decon_setcolreg(unsigned regno,
 }
 EXPORT_SYMBOL(decon_setcolreg);
 
-static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *info)
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+static DEFINE_MUTEX(decon_dp_arb_mutex);
+
+void decon_dp_arb_lock(void)
 {
-	struct decon_win *win = info->par;
-	struct decon_device *decon = win->decon;
-	struct decon_device *decon0;
+	mutex_lock(&decon_dp_arb_mutex);
+}
+
+void decon_dp_arb_unlock(void)
+{
+	mutex_unlock(&decon_dp_arb_mutex);
+}
+
+static int decon_dp_pick_free_dpp(struct decon_device *decon,
+		struct decon_device *decon0, int preferred, bool strict)
+{
+	int ch;
+	int max_ch = (decon->dt.dpp_cnt > 2) ? (decon->dt.dpp_cnt - 2) : 0;
+	unsigned long used_all = decon0 ?
+		(decon0->cur_using_dpp | decon0->prev_used_dpp) : 0;
+	unsigned long used_cur = decon0 ? decon0->cur_using_dpp : 0;
+
+	if (preferred >= 1 && preferred <= max_ch && !(used_all & BIT(preferred)))
+		return preferred;
+
+	for (ch = max_ch; ch >= 1; ch--) {
+		if (!(used_all & BIT(ch)))
+			return ch;
+	}
+
+	if (!strict) {
+		for (ch = max_ch; ch >= 1; ch--) {
+			if (!(used_cur & BIT(ch)))
+				return ch;
+		}
+		if (!(used_cur & BIT(0)))
+			return 0;
+	}
+
+	return -EBUSY;
+}
+
+static int _decon_dp_program_fb_locked(struct decon_device *decon,
+		struct fb_var_screeninfo *var, struct fb_info *info,
+		int dpp_id, bool enable_win, bool reset_old)
+{
+	struct decon_win *win = decon->win[decon->dt.dft_win];
 	struct v4l2_subdev *sd = NULL;
 	struct decon_win_config config;
 	struct decon_mode_info psr;
@@ -1269,60 +1311,59 @@ static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *i
 	struct decon_reg_data *regs;
 	unsigned long aclk_khz;
 	int win_no = decon->dt.dft_win;
-	int dpp_id = decon->dt.dft_ch;
 	int i, ret = 0;
 
-#if defined(CONFIG_EXYNOS_DISPLAYPORT)
-	if (!IS_DISPLAYPORT_HPD_PLUG_STATE()) {
-		decon_dbg("%s: decon%d DP HPD unplugged\n", __func__, decon->id);
+	if (!IS_DECON_ON_STATE(decon)) {
+		decon_warn("%s: decon%d not active (state:%d)\n",
+				__func__, decon->id, decon->state);
 		return 0;
 	}
-#endif
 
-	if (!win->dp_fb_buf.dma_addr) {
-		decon_err("%s: decon%d dp_fb_buf not allocated\n", __func__, decon->id);
+	if (enable_win && !win->dp_fb_buf.dma_addr) {
+		decon_err("%s: decon%d dp_fb_buf not allocated\n",
+				__func__, decon->id);
 		return -ENOMEM;
-	}
-
-	if (IS_DECON_OFF_STATE(decon)) {
-		ret = decon_update_pwr_state(decon, DISP_PWR_NORMAL);
-		if (ret) {
-			decon_err("%s: failed to power on decon%d (%d)\n",
-					__func__, decon->id, ret);
-			return ret;
-		}
 	}
 
 	regs = kzalloc(sizeof(struct decon_reg_data), GFP_KERNEL);
 	if (!regs)
 		return -ENOMEM;
 
-	mutex_lock(&decon->lock);
+	decon_to_psr_info(decon, &psr);
 
-	if (!IS_DECON_ON_STATE(decon)) {
-		decon_warn("%s: decon%d not active (state:%d)\n",
-				__func__, decon->id, decon->state);
-		goto out_unlock;
+	for (i = 0; i < decon->dt.max_win; i++) {
+		regs->win_regs[i].wincon = 0;
+		regs->win_regs[i].winmap_state = true;
+		regs->dpp_config[i].state = DECON_WIN_STATE_DISABLED;
 	}
 
-	/*
-	 * Avoid IDMA channel collision with decon0 (which defaults to ch 0 / GF0,
-	 * even if decon0 is currently in HIBER with cur_using_dpp == 0).
-	 */
-	if (dpp_id == 0 && decon->dt.dpp_cnt > 3)
-		dpp_id = 2; /* IDMA_GF1 */
+	if (!enable_win) {
+		regs->num_of_window = 0;
+		decon->cur_using_dpp = 0;
+		win->dpp_id = 0xF;
 
-	decon0 = get_decon_drvdata(0);
-	if (decon0 && !IS_DECON_OFF_STATE(decon0) &&
-			test_bit(dpp_id, &decon0->cur_using_dpp)) {
-		int ch;
-
-		for (ch = decon->dt.dpp_cnt - 2; ch >= 1; ch--) {
-			if (!test_bit(ch, &decon0->cur_using_dpp)) {
-				dpp_id = ch;
-				break;
-			}
+		if (decon_reg_wait_update_done_and_mask(decon->id, &psr,
+					SHADOW_UPDATE_TIMEOUT) > 0) {
+			decon_warn("%s: decon%d SHADOW_UPDATE_TIMEOUT\n",
+					__func__, decon->id);
+			ret = -ETIMEDOUT;
+			goto out_free;
 		}
+
+		for (i = 0; i < decon->dt.max_win; i++) {
+			decon_reg_set_window_control(decon->id, i,
+					&regs->win_regs[i],
+					regs->win_regs[i].winmap_state);
+		}
+		decon_reg_all_win_shadow_update_req(decon->id);
+		decon_reg_start(decon->id, &psr);
+		decon_wait_for_vsync(decon, VSYNC_TIMEOUT_MSEC);
+		if (decon_reg_wait_update_done_timeout(decon->id,
+					SHADOW_UPDATE_TIMEOUT) < 0)
+			decon_err("%s: decon%d wait_for_update_timeout\n",
+					__func__, decon->id);
+		decon_dpp_stop(decon, reset_old);
+		goto out_free;
 	}
 
 	memset(&config, 0, sizeof(struct decon_win_config));
@@ -1343,7 +1384,7 @@ static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *i
 	default:
 		decon_err("%s: unsupported bpp %d\n", __func__, var->bits_per_pixel);
 		ret = -EINVAL;
-		goto out_unlock;
+		goto out_free;
 	}
 
 	info->fix.smem_start = win->dp_fb_buf.dma_addr;
@@ -1374,25 +1415,17 @@ static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *i
 
 	ret = decon_check_limitation(decon, win_no, &config);
 	if (ret < 0)
-		goto out_unlock;
-
-	decon_to_psr_info(decon, &psr);
+		goto out_free;
 
 	if (decon_reg_wait_update_done_and_mask(decon->id, &psr,
 				SHADOW_UPDATE_TIMEOUT) > 0) {
 		decon_warn("%s: decon%d SHADOW_UPDATE_TIMEOUT\n", __func__, decon->id);
 		ret = -ETIMEDOUT;
-		goto out_unlock;
+		goto out_free;
 	}
 
 	/* Populate regs->win_regs[] and regs->dpp_config[] BEFORE BTS BW calculation */
 	regs->num_of_window = 1;
-	for (i = 0; i < decon->dt.max_win; i++) {
-		regs->win_regs[i].wincon = 0;
-		regs->win_regs[i].winmap_state = true;
-		regs->dpp_config[i].state = DECON_WIN_STATE_DISABLED;
-	}
-
 	regs->win_regs[win_no].wincon = wincon(dpu_get_alpha_len(config.format), 0, 0,
 			config.plane_alpha, config.blending, win_no);
 	regs->win_regs[win_no].start_pos = win_start_pos(config.dst.x, config.dst.y);
@@ -1422,7 +1455,8 @@ static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *i
 	decon->bts.ops->bts_update_bw(decon, regs, 0);
 #endif
 
-	memcpy(&info->var, var, sizeof(struct fb_var_screeninfo));
+	if (var != &info->var)
+		memcpy(&info->var, var, sizeof(struct fb_var_screeninfo));
 	info->fix.visual = fb_visual(var->bits_per_pixel, 0);
 	info->fix.line_length = fb_linelength(config.src.f_w, var->bits_per_pixel);
 	info->fix.xpanstep = fb_panstep(var->xres, config.src.f_w);
@@ -1462,15 +1496,114 @@ static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *i
 	if (decon_reg_wait_update_done_timeout(decon->id, SHADOW_UPDATE_TIMEOUT) < 0)
 		decon_err("%s: decon%d wait_for_update_timeout\n", __func__, decon->id);
 
-	decon_dpp_stop(decon, false);
+	decon_dpp_stop(decon, reset_old);
 
 out_bts:
 #if defined(CONFIG_EXYNOS_BTS)
 	decon->bts.ops->bts_update_bw(decon, regs, 1);
 #endif
-out_unlock:
-	mutex_unlock(&decon->lock);
+out_free:
 	kfree(regs);
+	return ret;
+}
+
+/* Must be called with decon_dp_arb_mutex held */
+void decon_dp_evict_dpp(struct decon_device *decon0)
+{
+	struct displayport_device *displayport = get_displayport_drvdata();
+	struct decon_device *decon2 = get_decon_drvdata(2);
+	struct decon_win *win;
+	struct fb_info *fbinfo;
+	struct fb_var_screeninfo var;
+	int new_ch;
+
+	if (!decon0 || decon0->id != 0 || !decon2 ||
+			decon2->dt.out_type != DECON_OUT_DP)
+		return;
+
+	if (displayport && displayport->hwc_active)
+		return;
+
+	mutex_lock(&decon2->lock);
+	if (!IS_DECON_ON_STATE(decon2))
+		goto out_unlock;
+	if (!(decon2->cur_using_dpp & decon0->cur_using_dpp))
+		goto out_unlock;
+	if (!decon2->win[decon2->dt.dft_win] ||
+			!decon2->win[decon2->dt.dft_win]->fbinfo)
+		goto out_unlock;
+
+	win = decon2->win[decon2->dt.dft_win];
+	fbinfo = win->fbinfo;
+	var = fbinfo->var;
+
+	new_ch = decon_dp_pick_free_dpp(decon2, decon0, -1, true);
+	if (new_ch >= 0) {
+		decon_info("decon0 DPP conflict (mask 0x%lx): moving decon2 ch 0x%lx -> %d\n",
+				decon0->cur_using_dpp, decon2->cur_using_dpp, new_ch);
+		_decon_dp_program_fb_locked(decon2, &var, fbinfo,
+				new_ch, true, true);
+	} else {
+		decon_warn("decon0 using all DPPs (0x%lx): temporarily yielding decon2\n",
+				decon0->cur_using_dpp);
+		_decon_dp_program_fb_locked(decon2, &var, fbinfo,
+				0, false, true);
+	}
+out_unlock:
+	mutex_unlock(&decon2->lock);
+}
+#endif
+
+static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *info)
+{
+	struct decon_win *win = info->par;
+	struct decon_device *decon = win->decon;
+	int ret = 0;
+
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+	if (!IS_DISPLAYPORT_HPD_PLUG_STATE()) {
+		decon_dbg("%s: decon%d DP HPD unplugged\n", __func__, decon->id);
+		return 0;
+	}
+#endif
+
+	if (!win->dp_fb_buf.dma_addr) {
+		decon_err("%s: decon%d dp_fb_buf not allocated\n", __func__, decon->id);
+		return -ENOMEM;
+	}
+
+	if (IS_DECON_OFF_STATE(decon)) {
+		ret = decon_update_pwr_state(decon, DISP_PWR_NORMAL);
+		if (ret) {
+			decon_err("%s: failed to power on decon%d (%d)\n",
+					__func__, decon->id, ret);
+			return ret;
+		}
+	}
+
+#if defined(CONFIG_EXYNOS_DISPLAYPORT)
+	{
+		struct decon_device *decon0;
+		int dpp_id;
+
+		decon_dp_arb_lock();
+		mutex_lock(&decon->lock);
+
+		decon0 = get_decon_drvdata(0);
+		/* Prefer highest non-AFBC IDMA channel (ch 5 / VGS) away from decon0 */
+		dpp_id = test_bit(win->dpp_id, &decon->cur_using_dpp) ?
+				win->dpp_id : -1;
+		dpp_id = decon_dp_pick_free_dpp(decon, decon0, dpp_id, false);
+		if (dpp_id < 0)
+			dpp_id = (decon->dt.dpp_cnt > 2) ? (decon->dt.dpp_cnt - 2) : 2;
+
+		ret = _decon_dp_program_fb_locked(decon, var, info, dpp_id, true,
+				(win->dpp_id != dpp_id));
+
+		mutex_unlock(&decon->lock);
+		decon_dp_arb_unlock();
+	}
+#endif
 	return ret;
 }
 

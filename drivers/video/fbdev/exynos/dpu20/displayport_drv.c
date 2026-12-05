@@ -1050,31 +1050,37 @@ static void displayport_populate_fb_modelist(struct fb_info *fbinfo,
 	}
 }
 
-static int displayport_find_fbdev_video(u32 xres, u32 yres, u32 pixclock,
+static int displayport_find_fbdev_video(const struct fb_var_screeninfo *var,
 		u32 smem_len, videoformat fallback)
 {
 	int pass, i;
 	int best = -1;
 	u64 best_diff = U64_MAX;
+	u32 var_htot = var->xres + var->left_margin + var->right_margin + var->hsync_len;
+	u32 var_vtot = var->yres + var->upper_margin + var->lower_margin + var->vsync_len;
 
 	for (pass = 0; pass < 2 && best < 0; pass++) {
 		for (i = 0; i < supported_videos_pre_cnt; i++) {
 			const struct v4l2_bt_timings *bt = &supported_videos[i].dv_timings.bt;
-			u32 pclk_ps;
+			u32 pclk_ps, bt_htot, bt_vtot;
 			u64 diff;
 
 			if (pass == 0 && !supported_videos[i].edid_support_match)
 				continue;
 			if (bt->interlaced || !bt->pixelclock)
 				continue;
-			if (bt->width != xres || bt->height != yres)
+			if (bt->width != var->xres || bt->height != var->yres)
 				continue;
 			if ((u64)bt->width * bt->height * 2 * (DEFAULT_BPP / 8) > smem_len)
 				continue;
 
 			pclk_ps = (u32)div64_u64(1000000000000ULL, bt->pixelclock);
-			if (pixclock)
-				diff = abs((s64)pclk_ps - (s64)pixclock);
+			bt_htot = bt->width + bt->hbackporch + bt->hfrontporch + bt->hsync;
+			bt_vtot = bt->height + bt->vbackporch + bt->vfrontporch + bt->vsync;
+			if (var->pixclock)
+				diff = ((u64)abs((s64)pclk_ps - (s64)var->pixclock) << 16) +
+					(u64)abs((s64)bt_htot - (s64)var_htot) +
+					(u64)abs((s64)bt_vtot - (s64)var_vtot);
 			else
 				diff = (i == fallback) ? 0 : (1000000ULL - supported_videos[i].fps);
 
@@ -1109,8 +1115,7 @@ int displayport_fbdev_set_mode(struct decon_device *decon,
 	if (!displayport->hpd_current_state || displayport->hwc_active)
 		goto out_unlock;
 
-	target = displayport_find_fbdev_video(var->xres, var->yres,
-			var->pixclock, fbinfo->fix.smem_len,
+	target = displayport_find_fbdev_video(var, fbinfo->fix.smem_len,
 			displayport->cur_video);
 	if (target < 0)
 		goto out_sync_var;
