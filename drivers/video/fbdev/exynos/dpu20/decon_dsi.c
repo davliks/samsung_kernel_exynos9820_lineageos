@@ -1189,15 +1189,17 @@ int decon_check_var(struct fb_var_screeninfo *var, struct fb_info *info)
 	}
 
 	if (decon->dt.out_type == DECON_OUT_DP) {
-		u64 need = (u64)var->xres_virtual * var->yres_virtual *
-				(var->bits_per_pixel / 8);
+		if (info->fix.smem_len) {
+			u64 need = (u64)var->xres_virtual * var->yres_virtual *
+					(var->bits_per_pixel / 8);
 
-		if (need > info->fix.smem_len) {
-			decon_err("fb%d var %ux%u (%ux%u virt, %dbpp) exceeds smem_len %u\n",
-					decon->id, var->xres, var->yres,
-					var->xres_virtual, var->yres_virtual,
-					var->bits_per_pixel, info->fix.smem_len);
-			return -EINVAL;
+			if (need > info->fix.smem_len) {
+				decon_err("fb%d var %ux%u (%ux%u virt, %dbpp) exceeds smem_len %u\n",
+						decon->id, var->xres, var->yres,
+						var->xres_virtual, var->yres_virtual,
+						var->bits_per_pixel, info->fix.smem_len);
+				return -EINVAL;
+			}
 		}
 		if (!var->pixclock && info->var.pixclock)
 			var->pixclock = info->var.pixclock;
