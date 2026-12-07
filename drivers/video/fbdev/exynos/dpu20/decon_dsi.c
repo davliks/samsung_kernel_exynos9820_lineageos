@@ -1312,8 +1312,8 @@ static int decon_dp_pan_display(struct fb_var_screeninfo *var, struct fb_info *i
 		break;
 	case 24:
 	case 32:
-		/* Matches R@16 G@8 B@0 A@24 configured in decon_check_var */
-		config.format = DECON_PIXEL_FORMAT_ARGB_8888;
+		/* BGRX_8888 translates via dpu_translate_fmt_to_dpp to XRGB_8888 (R@16 G@8 B@0) */
+		config.format = DECON_PIXEL_FORMAT_BGRX_8888;
 		break;
 	default:
 		decon_err("%s: unsupported bpp %d\n", __func__, var->bits_per_pixel);
@@ -1508,8 +1508,8 @@ int decon_dsi_pan_display(struct fb_var_screeninfo *var, struct fb_info *info)
 		break;
 	case 24:
 	case 32:
-		/* Matches R@16 G@8 B@0 A@24 configured in decon_check_var */
-		config.format = DECON_PIXEL_FORMAT_ARGB_8888;
+		/* BGRX_8888 translates via dpu_translate_fmt_to_dpp to XRGB_8888 (R@16 G@8 B@0) */
+		config.format = DECON_PIXEL_FORMAT_BGRX_8888;
 		bpp_bytes = 4;
 		break;
 	default:

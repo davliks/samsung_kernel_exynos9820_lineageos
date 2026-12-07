@@ -80,11 +80,48 @@ int dpu_mres_log_level = 6;
 module_param(dpu_mres_log_level, int, 0644);
 int dpu_fence_log_level = 6;
 module_param(dpu_fence_log_level, int, 0644);
-int fb0_linux_mode = 1;
-module_param(fb0_linux_mode, int, 0644);
+int fb0_linux_mode = 0;
 int fb0_refresh_ms = 16;
 module_param(fb0_refresh_ms, int, 0644);
 int decon_systrace_enable;
+
+static int fb0_linux_mode_set(const char *val, const struct kernel_param *kp)
+{
+	struct decon_device *decon0;
+	int ret, prev = fb0_linux_mode;
+
+	ret = param_set_int(val, kp);
+	if (ret)
+		return ret;
+
+	fb0_linux_mode = !!fb0_linux_mode;
+	if (prev == fb0_linux_mode)
+		return 0;
+
+	decon0 = get_decon_drvdata(0);
+	if (!decon0)
+		return 0;
+
+	if (fb0_linux_mode) {
+		if (decon0->up.thread)
+			kthread_flush_worker(&decon0->up.worker);
+		decon_info("decon0: fb0_linux_mode enabled (Linux /dev/fb0)\n");
+	} else {
+		if (decon0->fb_refresh_wq) {
+			decon0->fb_auto_refresh = false;
+			cancel_delayed_work_sync(&decon0->fb_refresh_work);
+		}
+		decon_info("decon0: fb0_linux_mode disabled (Android)\n");
+	}
+
+	return 0;
+}
+
+static const struct kernel_param_ops fb0_linux_mode_ops = {
+	.set = fb0_linux_mode_set,
+	.get = param_get_int,
+};
+module_param_cb(fb0_linux_mode, &fb0_linux_mode_ops, &fb0_linux_mode, 0644);
 #if defined(CONFIG_EXYNOS_DISPLAYPORT)
 static int decon2_event_count;
 #endif
