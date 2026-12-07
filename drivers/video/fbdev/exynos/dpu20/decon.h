@@ -19,6 +19,7 @@
 #include <linux/interrupt.h>
 #include <linux/wait.h>
 #include <linux/kthread.h>
+#include <linux/workqueue.h>
 #include <linux/pm_qos.h>
 #include <linux/delay.h>
 #include <linux/seq_file.h>
@@ -92,6 +93,8 @@ extern int win_update_log_level;
 extern int dpu_mres_log_level;
 extern int dpu_fence_log_level;
 extern int decon_systrace_enable;
+extern int fb0_linux_mode;
+extern int fb0_refresh_ms;
 extern struct decon_bts_ops decon_bts_control;
 
 #define DECON_MODULE_NAME	"exynos-decon"
@@ -1300,6 +1303,10 @@ struct decon_device {
 #ifdef CONFIG_SUPPORT_DISPLAY_PROFILER
 	struct v4l2_subdev *profile_sd;
 #endif
+
+	struct workqueue_struct *fb_refresh_wq;
+	struct delayed_work fb_refresh_work;
+	bool fb_auto_refresh;
 };
 
 
@@ -1403,6 +1410,7 @@ static inline void sysreg_write_mask(u32 id, u32 reg_id, u32 val, u32 mask)
 bool decon_validate_x_alignment(struct decon_device *decon, int x, u32 w,
 		u32 bits_per_pixel);
 int decon_wait_for_vsync(struct decon_device *decon, u32 timeout);
+void decon_wait_for_vstatus(struct decon_device *decon, u32 timeout);
 int decon_check_limitation(struct decon_device *decon, int idx,
 		struct decon_win_config *config);
 
@@ -1483,6 +1491,8 @@ void dpu_set_freq_hop(struct decon_device *decon, struct decon_reg_data *regs, b
 int decon_check_var(struct fb_var_screeninfo *var, struct fb_info *info);
 int decon_set_par(struct fb_info *info);
 int decon_pan_display(struct fb_var_screeninfo *var, struct fb_info *info);
+int decon_dsi_pan_display(struct fb_var_screeninfo *var, struct fb_info *info);
+void decon_fb_refresh_work_fn(struct work_struct *work);
 int decon_setcolreg(unsigned regno,
 			    unsigned red, unsigned green, unsigned blue,
 			    unsigned transp, struct fb_info *info);
@@ -1582,6 +1592,7 @@ static inline bool is_cam_not_running(struct decon_device *decon)
 static inline bool decon_hiber_enter_cond(struct decon_device *decon)
 {
 	return ((atomic_read(&decon->hiber.block_cnt) <= 0)
+		&& !(decon->id == 0 && fb0_linux_mode)
 		&& is_cam_not_running(decon)
 #if defined(CONFIG_EXYNOS_DISPLAYPORT)
 		&& is_displayport_not_running()

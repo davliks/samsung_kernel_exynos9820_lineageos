@@ -80,6 +80,10 @@ int dpu_mres_log_level = 6;
 module_param(dpu_mres_log_level, int, 0644);
 int dpu_fence_log_level = 6;
 module_param(dpu_fence_log_level, int, 0644);
+int fb0_linux_mode = 1;
+module_param(fb0_linux_mode, int, 0644);
+int fb0_refresh_ms = 16;
+module_param(fb0_refresh_ms, int, 0644);
 int decon_systrace_enable;
 #if defined(CONFIG_EXYNOS_DISPLAYPORT)
 static int decon2_event_count;
@@ -615,6 +619,8 @@ int _decon_enable(struct decon_device *decon, enum decon_state state)
 	int ret = 0;
 
 	if (IS_DECON_ON_STATE(decon)) {
+		enum decon_state prev_state = decon->state;
+
 		decon_warn("%s decon-%d already on(%s) state\n", __func__,
 				decon->id, decon_state_names[decon->state]);
 		ret = decon_set_out_sd_state(decon, state);
@@ -624,27 +630,14 @@ int _decon_enable(struct decon_device *decon, enum decon_state state)
 			return ret;
 		}
 		decon->state = state;
-		return 0;
-	}
-
-	if (decon->dt.out_type == DECON_OUT_DP) {
-#if defined(CONFIG_EXYNOS_DISPLAYPORT)
-		if (!IS_DISPLAYPORT_HPD_PLUG_STATE()) {
-			decon_info("decon-%d skip enable (DP HPD unplugged)\n",
-					decon->id);
-			return -ENODEV;
-		}
+		if (prev_state == DECON_STATE_INIT && state == DECON_STATE_ON) {
+#if defined(CONFIG_EXYNOS_BTS)
+			decon->bts.ops->bts_acquire_bw(decon);
 #endif
-		if (!decon->lcd_info)
-			decon_displayport_get_out_sd(decon);
-		ret = pm_runtime_get_sync(decon->dev);
-		if (ret < 0) {
-			decon_err("decon-%d failed pm_runtime_get_sync (%d)\n",
-					decon->id, ret);
-			pm_runtime_put_noidle(decon->dev);
-			return ret;
+			decon_to_psr_info(decon, &psr);
+			decon_reg_set_int(decon->id, &psr, 1);
 		}
-		ret = 0;
+		return 0;
 	}
 
 	pm_stay_awake(decon->dev);
@@ -667,14 +660,6 @@ int _decon_enable(struct decon_device *decon, enum decon_state state)
 	if (ret < 0) {
 		decon_err("%s decon-%d failed to set subdev %s state\n",
 				__func__, decon->id, decon_state_names[state]);
-		if (decon->dt.out_type == DECON_OUT_DP) {
-#if defined(CONFIG_EXYNOS_BTS)
-			decon->bts.ops->bts_release_bw(decon);
-#endif
-			pm_relax(decon->dev);
-			pm_runtime_put_sync(decon->dev);
-			return ret;
-		}
 	}
 
 	decon_to_init_param(decon, &p);
@@ -1002,9 +987,6 @@ int _decon_disable(struct decon_device *decon, enum decon_state state)
 
 	decon->state = state;
 
-	if (decon->dt.out_type == DECON_OUT_DP)
-		pm_runtime_put_sync(decon->dev);
-
 #if defined(CONFIG_EXYNOS_PD)
 	if (decon->pm_domain) {
 		if (dpu_pm_domain_check_status(decon->pm_domain)) {
@@ -1145,6 +1127,12 @@ int decon_update_pwr_state(struct decon_device *decon, u32 mode)
 		goto out;
 	}
 
+	if (mode == DISP_PWR_OFF && decon->id == 0 && fb0_linux_mode
+			&& !decon_is_enter_shutdown(decon)) {
+		decon_info("skip decon-0 disable (fb0_linux_mode)\n");
+		goto out;
+	}
+
 #if defined(CONFIG_EXYNOS_DISPLAYPORT)
 	if (mode == DISP_PWR_NORMAL && decon->dt.out_type == DECON_OUT_DP) {
 		struct decon_device *decon0 = get_decon_drvdata(0);
@@ -1245,8 +1233,6 @@ static int decon_dp_disable(struct decon_device *decon)
 #endif
 
 	decon->state = DECON_STATE_OFF;
-	pm_relax(decon->dev);
-	pm_runtime_put_sync(decon->dev);
 err:
 	mutex_unlock(&decon->lock);
 	return ret;
@@ -1305,15 +1291,6 @@ static int decon_blank(int blank_mode, struct fb_info *info)
 #endif
 		break;
 	case FB_BLANK_UNBLANK:
-		if (decon->dt.out_type == DECON_OUT_DP) {
-#if defined(CONFIG_EXYNOS_DISPLAYPORT)
-			if (!IS_DISPLAYPORT_HPD_PLUG_STATE()) {
-				decon_info("decon-%d skip UNBLANK (DP HPD unplugged)\n",
-						decon->id);
-				break;
-			}
-#endif
-		}
 		DPU_EVENT_LOG(DPU_EVT_UNBLANK, &decon->sd, ktime_set(0, 0));
 		ret = decon_update_pwr_state(decon, DISP_PWR_NORMAL);
 		if (ret) {
@@ -2592,9 +2569,6 @@ static void decon_update_regs(struct decon_device *decon,
 	int i, err;
 	/* flag for video emulation */
 	int video_emul_en;
-#if defined(CONFIG_EXYNOS_DISPLAYPORT)
-	bool dp_arb_locked = false;
-#endif
 
 	video_emul_en = 0;
 #if defined(CONFIG_SUPPORT_HMD) && defined(CONFIG_EXYNOS_COMMON_PANEL)
@@ -2637,17 +2611,7 @@ video_emul_check_done:
 	decon_update_afbc_info(decon, regs, true);
 #endif
 
-#if defined(CONFIG_EXYNOS_DISPLAYPORT)
-	if (decon->id == 0) {
-		decon_dp_arb_lock();
-		dp_arb_locked = true;
-	}
-#endif
 	decon_check_used_dpp(decon, regs);
-#if defined(CONFIG_EXYNOS_DISPLAYPORT)
-	if (dp_arb_locked)
-		decon_dp_evict_dpp(decon);
-#endif
 
 	decon_update_hdr_info(decon, regs);
 
@@ -2667,12 +2631,6 @@ video_emul_check_done:
 	if (regs->num_of_window) {
 #endif
 		if (__decon_update_regs(decon, regs) < 0) {
-#if defined(CONFIG_EXYNOS_DISPLAYPORT)
-			if (dp_arb_locked) {
-				decon_dp_arb_unlock();
-				dp_arb_locked = false;
-			}
-#endif
 #if defined(CONFIG_EXYNOS_COMMON_PANEL)
 			if (decon_is_bypass(decon))
 				goto end;
@@ -2686,24 +2644,12 @@ video_emul_check_done:
 #endif
 			BUG();
 		}
-#if defined(CONFIG_EXYNOS_DISPLAYPORT)
-		if (dp_arb_locked) {
-			decon_dp_arb_unlock();
-			dp_arb_locked = false;
-		}
-#endif
 		if (!regs->num_of_window) {
 			decon_save_cur_buf_info(decon, regs);
 			decon_wait_for_vsync(decon, VSYNC_TIMEOUT_MSEC);
 			goto end;
 		}
 	} else {
-#if defined(CONFIG_EXYNOS_DISPLAYPORT)
-		if (dp_arb_locked) {
-			decon_dp_arb_unlock();
-			dp_arb_locked = false;
-		}
-#endif
 		if (regs->dpp_config[DECON_WIN_UPDATE_IDX].state ==
 				DECON_WIN_STATE_MRESOL) {
 			if (regs->mres_update) {
@@ -2811,23 +2757,10 @@ int decon_update_last_regs(struct decon_device *decon,
 {
 	int ret = 0;
 	struct decon_mode_info psr;
-#if defined(CONFIG_EXYNOS_DISPLAYPORT)
-	bool dp_arb_locked = false;
-#endif
 
 	decon_exit_hiber(decon);
 
-#if defined(CONFIG_EXYNOS_DISPLAYPORT)
-	if (decon->id == 0) {
-		decon_dp_arb_lock();
-		dp_arb_locked = true;
-	}
-#endif
 	decon_check_used_dpp(decon, regs);
-#if defined(CONFIG_EXYNOS_DISPLAYPORT)
-	if (dp_arb_locked)
-		decon_dp_evict_dpp(decon);
-#endif
 
 	decon_update_hdr_info(decon, regs);
 
@@ -2843,33 +2776,15 @@ int decon_update_last_regs(struct decon_device *decon,
 
 	if (regs->num_of_window) {
 		if (__decon_update_regs(decon, regs) < 0) {
-#if defined(CONFIG_EXYNOS_DISPLAYPORT)
-			if (dp_arb_locked) {
-				decon_dp_arb_unlock();
-				dp_arb_locked = false;
-			}
-#endif
 			decon_err("%s decon_update_regs failed\n", __func__);
 			goto end;
 		}
-#if defined(CONFIG_EXYNOS_DISPLAYPORT)
-		if (dp_arb_locked) {
-			decon_dp_arb_unlock();
-			dp_arb_locked = false;
-		}
-#endif
 		if (!regs->num_of_window) {
 			decon_save_cur_buf_info(decon, regs);
 			decon_wait_for_vsync(decon, VSYNC_TIMEOUT_MSEC);
 			goto end;
 		}
 	} else {
-#if defined(CONFIG_EXYNOS_DISPLAYPORT)
-		if (dp_arb_locked) {
-			decon_dp_arb_unlock();
-			dp_arb_locked = false;
-		}
-#endif
 		decon_save_cur_buf_info(decon, regs);
 		decon_wait_for_vsync(decon, VSYNC_TIMEOUT_MSEC);
 		goto end;
@@ -3090,6 +3005,7 @@ static int decon_set_win_config(struct decon_device *decon,
 	mutex_lock(&decon->lock);
 
 	if (IS_DECON_OFF_STATE(decon) ||
+		(decon->id == 0 && fb0_linux_mode) ||
 #if defined(CONFIG_EXYNOS_COMMON_PANEL)
 		decon_is_bypass(decon) ||
 		decon->state == DECON_STATE_DOZE_WAKE ||
@@ -3671,6 +3587,9 @@ static int decon_ioctl(struct fb_info *info, unsigned int cmd,
 		break;
 
 	case S3CFB_POWER_MODE:
+		if (decon->id == 0 && fb0_linux_mode)
+			break;
+
 		if (!IS_ENABLED(CONFIG_EXYNOS_DOZE)) {
 			decon_info("DOZE mode is disabled\n");
 			break;
@@ -3818,6 +3737,9 @@ static int decon_ioctl(struct fb_info *info, unsigned int cmd,
 		break;
 
 	case EXYNOS_SET_DISPLAY_MODE:
+		if (decon->id == 0 && fb0_linux_mode)
+			break;
+
 		if (copy_from_user(&dm_info,
 				   (struct decon_display_mode __user *)arg,
 				   sizeof(struct decon_display_mode))) {
@@ -3898,6 +3820,8 @@ static ssize_t decon_fb_read(struct fb_info *info, char __user *buf,
 static ssize_t decon_fb_write(struct fb_info *info, const char __user *buf,
 		size_t count, loff_t *ppos)
 {
+	struct decon_win *win = info->par;
+	struct decon_device *decon = win->decon;
 	unsigned long p = *ppos;
 	size_t total_size = info->fix.smem_len;
 
@@ -3911,6 +3835,11 @@ static ssize_t decon_fb_write(struct fb_info *info, const char __user *buf,
 		return -EFAULT;
 
 	*ppos += count;
+
+	if (decon->id == 0 && decon->dt.out_type == DECON_OUT_DSI &&
+			fb0_linux_mode && decon->fb_refresh_wq)
+		queue_delayed_work(decon->fb_refresh_wq,
+				&decon->fb_refresh_work, msecs_to_jiffies(16));
 	return count;
 }
 
@@ -3931,7 +3860,8 @@ int decon_release(struct fb_info *info, int user)
 				decon->id, decon->out_sd[0]->name);
 	}
 
-	if (decon->dt.out_type == DECON_OUT_DSI) {
+	if (decon->dt.out_type == DECON_OUT_DSI &&
+			!(decon->id == 0 && fb0_linux_mode)) {
 		decon_hiber_block_exit(decon);
 		ret = decon_update_pwr_state(decon, DISP_PWR_OFF);
 		if (ret)
@@ -4226,7 +4156,8 @@ static int decon_fb_alloc_memory(struct decon_device *decon, struct decon_win *w
 	fbi->screen_base = vaddr;
 	fbi->screen_size = size;
 
-	if (decon->dt.out_type != DECON_OUT_DP) {
+	if (decon->dt.out_type != DECON_OUT_DP &&
+			decon->dt.out_type != DECON_OUT_DSI) {
 #if !defined(CONFIG_SUPPORT_LEGACY_ION)
 		dma_buf_vunmap(buf, vaddr);
 #endif
@@ -4235,7 +4166,8 @@ static int decon_fb_alloc_memory(struct decon_device *decon, struct decon_win *w
 
 	win->dma_buf_data[1].fence = NULL;
 	win->dma_buf_data[2].fence = NULL;
-	win->plane_cnt = (decon->dt.out_type == DECON_OUT_DP) ? 0 : 1;
+	win->plane_cnt = (decon->dt.out_type == DECON_OUT_DP ||
+			decon->dt.out_type == DECON_OUT_DSI) ? 0 : 1;
 
 	if (decon->dt.out_type == DECON_OUT_DP) {
 #if defined(CONFIG_EXYNOS_DISPLAYPORT)
@@ -4246,7 +4178,8 @@ static int decon_fb_alloc_memory(struct decon_device *decon, struct decon_win *w
 		dsim = v4l2_get_subdevdata(decon->out_sd[0]);
 		dev = dsim->dev;
 	}
-	if (decon->dt.out_type == DECON_OUT_DP) {
+	if (decon->dt.out_type == DECON_OUT_DP ||
+			decon->dt.out_type == DECON_OUT_DSI) {
 #if defined(CONFIG_SUPPORT_LEGACY_ION)
 		ret = decon_map_ion_handle(decon, dev, &win->dp_fb_buf, handle,
 				buf, win->idx);
@@ -4436,7 +4369,8 @@ static int decon_acquire_window(struct decon_device *decon, int idx)
 			return ret;
 		}
 #if defined(CONFIG_FB_TEST)
-		if (decon->dt.out_type != DECON_OUT_DP) {
+		if (decon->dt.out_type != DECON_OUT_DP &&
+				decon->dt.out_type != DECON_OUT_DSI) {
 			ret = decon_fb_test_alloc_memory(decon,
 					win->fbinfo->fix.smem_len);
 			if (ret) {
@@ -5044,6 +4978,14 @@ static int decon_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_subdev;
 
+	if (decon->id == 0 && decon->dt.out_type == DECON_OUT_DSI) {
+		decon->fb_refresh_wq =
+			create_singlethread_workqueue("decon0_fb_wq");
+		INIT_DELAYED_WORK(&decon->fb_refresh_work,
+				decon_fb_refresh_work_fn);
+		decon->fb_auto_refresh = false;
+	}
+
 	ret = decon_acquire_windows(decon);
 	if (ret)
 		goto err_win;
@@ -5105,6 +5047,11 @@ static int decon_probe(struct platform_device *pdev)
 err_display:
 	decon_destroy_update_thread(decon);
 err_win:
+	if (decon->fb_refresh_wq) {
+		decon->fb_auto_refresh = false;
+		cancel_delayed_work_sync(&decon->fb_refresh_work);
+		destroy_workqueue(decon->fb_refresh_wq);
+	}
 	decon_unregister_subdevs(decon);
 err_subdev:
 	decon_destroy_debugfs(decon);
@@ -5131,6 +5078,12 @@ static int decon_remove(struct platform_device *pdev)
 {
 	struct decon_device *decon = platform_get_drvdata(pdev);
 	int i;
+
+	if (decon->fb_refresh_wq) {
+		decon->fb_auto_refresh = false;
+		cancel_delayed_work_sync(&decon->fb_refresh_work);
+		destroy_workqueue(decon->fb_refresh_wq);
+	}
 
 	decon->bts.ops->bts_deinit(decon);
 
@@ -5164,6 +5117,11 @@ static void decon_shutdown(struct platform_device *pdev)
 	int ret;
 
 	decon_enter_shutdown(decon);
+
+	if (decon->fb_refresh_wq) {
+		decon->fb_auto_refresh = false;
+		cancel_delayed_work_sync(&decon->fb_refresh_work);
+	}
 
 	if (!lock_fb_info(fbinfo)) {
 		decon_warn("%s: fblock is failed\n", __func__);
