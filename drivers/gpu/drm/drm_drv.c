@@ -796,9 +796,11 @@ int drm_dev_register(struct drm_device *dev, unsigned long flags)
 	if (ret)
 		goto err_minors;
 
-	ret = drm_minor_register(dev, DRM_MINOR_PRIMARY);
-	if (ret)
-		goto err_minors;
+	if (strcmp(driver->name, "vgem") != 0) {
+		ret = drm_minor_register(dev, DRM_MINOR_PRIMARY);
+		if (ret)
+			goto err_minors;
+	}
 
 	ret = create_compat_control_link(dev);
 	if (ret)
