@@ -1132,6 +1132,23 @@ static int exynos_devfreq_parse_dt(struct device_node *np, struct exynos_devfreq
 			of_property_match_string(np, "clock-names", buf))
 		return -ENODEV;
 
+#if defined(CONFIG_ECT)
+	if (devfreq_domain_name &&
+	    (!strcmp(devfreq_domain_name, "dvfs_mif") ||
+	     !strcmp(devfreq_domain_name, "dvfs_mfc") ||
+	     !strcmp(devfreq_domain_name, "dvfs_intcam"))) {
+		u32 cal_max = (u32)cal_dfs_get_max_freq(data->dfs_id);
+
+		if (cal_max > data->max_freq &&
+		    exynos_devfreq_get_opp_idx(data->opp_list,
+					       data->max_state, cal_max) >= 0) {
+			dev_info(data->dev, "Unlock %s max_freq: %u -> %u kHz\n",
+				 devfreq_domain_name, data->max_freq, cal_max);
+			data->max_freq = cal_max;
+		}
+	}
+#endif
+
 	if (!of_property_read_string(np, "use_get_dev", &use_get_dev)) {
 		if (!strcmp(use_get_dev, "true")) {
 			data->use_get_dev = true;
@@ -1258,6 +1275,17 @@ static int exynos_devfreq_parse_dt(struct device_node *np, struct exynos_devfreq
 				alt_data->hispeed_freq = ALTDVFS_HISPEED_FREQ;
 			if (of_property_read_u32(np, "tolerance", &alt_data->tolerance))
 				alt_data->tolerance = ALTDVFS_TOLERANCE;
+
+#if defined(CONFIG_ECT)
+			if (devfreq_domain_name && !strcmp(devfreq_domain_name, "dvfs_mif")) {
+				if (alt_data->min_sample_time > 20)
+					alt_data->min_sample_time = 20;
+				if (alt_data->hispeed_load > 85)
+					alt_data->hispeed_load = 85;
+				if (alt_data->hispeed_freq < 1539000)
+					alt_data->hispeed_freq = 1539000;
+			}
+#endif
 
 			/* Initial buffer and load setup */
 			alt_data->front = alt_data->buffer;

@@ -165,7 +165,7 @@ static int hiu_set_tb_ps_cfg(void)
 		val = 0;
 		val |= table[index].power_borrowed << PB_SHIFT;
 		val |= table[index].boost_level << BL_SHIFT;
-		val |= table[index].power_budget_limit << PBL_SHIFT;
+		val |= PBL_MASK << PBL_SHIFT;
 		val |= table[index].power_threshold_inc << TBPWRTHRESH_INC_SHIFT;
 
 		hiu_set_tb_ps_cfg_each(index, val);
@@ -551,6 +551,9 @@ static int exynos_hiu_update_data(struct cpufreq_policy *policy)
 	if (data->enabled)
 		return 0;
 
+	if (policy->cpuinfo.max_freq > data->boost_max)
+		data->boost_max = policy->cpuinfo.max_freq;
+
 	data->clipped_freq = data->boost_max;
 	hiu_stats_create_table(policy);
 
@@ -662,7 +665,7 @@ static struct attribute_group exynos_hiu_attr_group = {
 static int hiu_dt_parsing(struct device_node *dn)
 {
 	const char *buf;
-	unsigned int val;
+	unsigned int val = UINT_MAX;
 	int ret = 0;
 
 	ret |= of_property_read_u32(dn, "operation-mode", &data->operation_mode);
@@ -673,16 +676,20 @@ static int hiu_dt_parsing(struct device_node *dn)
 	if (ret)
 		return ret;
 
+	/* Unlock HIU SW power budget limit to max (0xFF) */
+	data->sw_pbl = REQPBL_MASK;
+
 	if (!of_property_read_u32(dn, "cal-id", &data->cal_id))
 		val = cal_dfs_get_max_freq(data->cal_id);
 	if (of_property_read_u32(dn, "boost-max", &data->boost_max))
 		data->boost_max = UINT_MAX;
-	data->boost_max = min(val, data->boost_max);
+	if (val != UINT_MAX && val > 0)
+		data->boost_max = val;
 	if (data->boost_max == UINT_MAX)
 		return -ENODEV;
 
-	if (of_property_read_u32(dn, "pc-enabled", &data->pc_enabled))
-		data->pc_enabled = 0;
+	/* Disable HIU hardware power-capping so Big M4 sustains OC clocks */
+	data->pc_enabled = 0;
 
 	if (of_property_read_u32(dn, "tb-enabled", &data->tb_enabled))
 		data->tb_enabled = 0;

@@ -416,6 +416,20 @@ unsigned int vclk_get_resume_freq(unsigned int id)
 	return rate;
 }
 
+static bool vclk_should_unlock_max(const char *name)
+{
+	if (!name)
+		return false;
+
+	return !strcmp(name, "dvfs_cpucl0") ||
+	       !strcmp(name, "dvfs_cpucl1") ||
+	       !strcmp(name, "dvfs_cpucl2") ||
+	       !strcmp(name, "dvfs_g3d") ||
+	       !strcmp(name, "dvfs_mif") ||
+	       !strcmp(name, "dvfs_mfc") ||
+	       !strcmp(name, "dvfs_intcam");
+}
+
 static int vclk_get_dfs_info(struct vclk *vclk)
 {
 	int i, j;
@@ -491,6 +505,10 @@ static int vclk_get_dfs_info(struct vclk *vclk)
 	}
 	vclk->boot_freq = 0;
 	vclk->resume_freq = 0;
+
+	if (vclk_should_unlock_max(vclk->name) && vclk->num_rates > 0 &&
+	    vclk->lut[0].rate > vclk->max_freq)
+		vclk->max_freq = vclk->lut[0].rate;
 
 	if (minmax_table != NULL) {
 		for (i = 0; i <  vclk->num_rates; i++) {
@@ -595,6 +613,10 @@ static int vclk_get_asv_info(struct vclk *vclk)
 		vclk->max_freq = domain->level_list[max_lv] * 1000;
 	else
 		vclk->max_freq = -1;
+
+	if (vclk_should_unlock_max(vclk->name) && vclk->num_rates > 0 &&
+	    vclk->lut && vclk->lut[0].rate > vclk->max_freq)
+		vclk->max_freq = vclk->lut[0].rate;
 
 	if (min_lv >= 0)
 		vclk->min_freq = domain->level_list[min_lv] * 1000;

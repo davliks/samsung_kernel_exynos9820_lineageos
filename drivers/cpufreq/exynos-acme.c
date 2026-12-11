@@ -1240,6 +1240,12 @@ static int init_constraint_table_dt(struct exynos_cpufreq_domain *domain,
 		if (freq == CPUFREQ_ENTRY_INVALID)
 			continue;
 
+		if (size >= 2 && freq >= table[0].master_freq) {
+			dm->c.freq_table[index].constraint_freq
+				= table[0].constraint_freq;
+			continue;
+		}
+
 		for (c_index = 0; c_index < size / 2; c_index++) {
 			/* find row same or nearby frequency */
 			if (freq <= table[c_index].master_freq)
@@ -1323,10 +1329,10 @@ static __init int init_domain(struct exynos_cpufreq_domain *domain,
 
 	/* Игнорируем заниженный лимит max-freq из DTB и ставим потолок таблицы CAL/ECT */
 	if (domain->id == 0) {
-		/* Little cluster (cpu0-cpu3): до 2002 МГц */
-		domain->max_freq = max(domain->max_freq, (unsigned int)2002000);
+		/* Little cluster (cpu0-cpu3): до 2106 МГц */
+		domain->max_freq = max(domain->max_freq, (unsigned int)2106000);
 	} else if (domain->id == 1) {
-		/* Mid cluster (cpu4-cpu5): до 2600/2704 МГц */
+		/* Mid cluster (cpu4-cpu5): до 2600 МГц */
 		domain->max_freq = max(domain->max_freq, (unsigned int)2600000);
 	} else if (domain->id == 2) {
 		/* Big cluster M4 (cpu6-cpu7): до 3016 МГц */

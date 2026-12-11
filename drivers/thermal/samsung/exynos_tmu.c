@@ -1495,6 +1495,87 @@ static int exynos_tmu_parse_ect(struct exynos_tmu_data *data)
 };
 #endif
 
+static void exynos_tmu_apply_oc_thermal_profile(struct exynos_tmu_data *data)
+{
+	struct thermal_zone_device *tz = data->tzd;
+	struct __thermal_zone *__tz;
+
+	if (!tz || !tz->tzp || !tz->devdata)
+		return;
+
+	__tz = (struct __thermal_zone *)tz->devdata;
+
+	if (!strncasecmp(tz->tzp->governor_name, "power_allocator",
+			 THERMAL_NAME_LENGTH)) {
+		/*
+		 * Raise switch-on to 85°C and control_temp to 95°C while
+		 * keeping strictly monotonic alert trips and 115°C hot trip.
+		 */
+		if (__tz->ntrips >= 8) {
+			__tz->trips[1].temperature = 85 * MCELSIUS;
+			__tz->trips[2].temperature = 95 * MCELSIUS;
+			__tz->trips[3].temperature = 98 * MCELSIUS;
+			__tz->trips[4].temperature = 102 * MCELSIUS;
+			__tz->trips[5].temperature = 106 * MCELSIUS;
+			__tz->trips[6].temperature = 110 * MCELSIUS;
+			__tz->trips[7].temperature = 115 * MCELSIUS;
+		} else if (__tz->ntrips >= 3) {
+			__tz->trips[1].temperature = 85 * MCELSIUS;
+			__tz->trips[2].temperature = 95 * MCELSIUS;
+		}
+
+		if (!strcasecmp(tz->type, "BIG")) {
+			tz->tzp->sustainable_power = 5000;
+			tz->tzp->integral_max = 2500;
+			tz->tzp->k_po = 800 << FRAC_BITS;
+			tz->tzp->k_pu = 400 << FRAC_BITS;
+			tz->tzp->k_i = 50 << FRAC_BITS;
+			if (data->hotplug_enable) {
+				data->hotplug_out_threshold = 105;
+				data->hotplug_in_threshold = 98;
+			}
+		} else if (!strcasecmp(tz->type, "MID")) {
+			tz->tzp->sustainable_power = 2800;
+			tz->tzp->integral_max = 1500;
+			tz->tzp->k_po = 500 << FRAC_BITS;
+			tz->tzp->k_pu = 300 << FRAC_BITS;
+			tz->tzp->k_i = 30 << FRAC_BITS;
+		} else if (!strcasecmp(tz->type, "G3D")) {
+			tz->tzp->sustainable_power = 5500;
+			tz->tzp->integral_max = 2500;
+			tz->tzp->k_po = 700 << FRAC_BITS;
+			tz->tzp->k_pu = 400 << FRAC_BITS;
+			tz->tzp->k_i = 40 << FRAC_BITS;
+		}
+
+		pr_info("exynos-tmu: %s OC thermal profile -> switch_on=85C, control=95C, p_sust=%u mW\n",
+			tz->type, tz->tzp->sustainable_power);
+	} else if (!strcasecmp(tz->type, "LITTLE") && __tz->ntrips >= 8 &&
+		   __tz->num_tbps >= 8) {
+		__tz->trips[1].temperature = 78 * MCELSIUS;
+		__tz->tbps[1].value = 2400000;
+		__tz->trips[2].temperature = 84 * MCELSIUS;
+		__tz->tbps[2].value = 2400000;
+		__tz->trips[3].temperature = 90 * MCELSIUS;
+		__tz->tbps[3].value = 2400000;
+		__tz->trips[4].temperature = 95 * MCELSIUS;
+		__tz->tbps[4].value = 1950000;
+		__tz->trips[5].temperature = 100 * MCELSIUS;
+		__tz->tbps[5].value = 1846000;
+		__tz->trips[6].temperature = 105 * MCELSIUS;
+		__tz->tbps[6].value = 1456000;
+		__tz->trips[7].temperature = 115 * MCELSIUS;
+		__tz->tbps[7].value = 546000;
+
+		if (data->hotplug_enable && data->hotplug_out_threshold < 105) {
+			data->hotplug_out_threshold = 105;
+			data->hotplug_in_threshold = 98;
+		}
+
+		pr_info("exynos-tmu: LITTLE OC thermal profile -> throttle start=95C\n");
+	}
+}
+
 #ifdef CONFIG_MALI_DEBUG_KERNEL_SYSFS
 struct exynos_tmu_data *gpu_thermal_data;
 #endif
@@ -1545,6 +1626,7 @@ static int exynos_tmu_probe(struct platform_device *pdev)
 #if defined(CONFIG_ECT)
 	exynos_tmu_parse_ect(data);
 #endif
+	exynos_tmu_apply_oc_thermal_profile(data);
 
 	data->num_probe = (readl(data->base + EXYNOS_TMU_REG_CONTROL1) >> EXYNOS_TMU_NUM_PROBE_SHIFT)
 				& EXYNOS_TMU_NUM_PROBE_MASK;

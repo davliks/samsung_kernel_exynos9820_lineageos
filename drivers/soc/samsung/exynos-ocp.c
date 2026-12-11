@@ -520,6 +520,7 @@ static int exynos_ocp_update_data(struct cpufreq_policy *policy)
 	data->flag = false;
 	data->min_freq = policy->user_policy.min;
 	data->max_freq = policy->user_policy.max;
+	data->max_freq_wo_ocp = max(data->max_freq_wo_ocp, data->max_freq);
 	data->clipped_freq = data->max_freq;
 	ocp_stats_create_table(policy);
 	control_ocp_interrupt(1);
@@ -759,6 +760,12 @@ static int ocp_dt_parsing(struct device_node *dn)
 	ret |= of_property_read_string(dn, "sibling-cpus", &buf);
 	if (ret)
 		return ret;
+
+	/* Keep HW OCP droop guard active, but recover faster from brief spikes */
+	if (data->release_threshold < 85)
+		data->release_threshold = 85;
+	if (data->release_duration > 10)
+		data->release_duration = 10;
 
 	cpulist_parse(buf, &data->cpus);
 	cpumask_and(&data->cpus, &data->cpus, cpu_possible_mask);
